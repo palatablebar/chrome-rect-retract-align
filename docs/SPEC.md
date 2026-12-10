@@ -39,6 +39,12 @@
   - 相同 `commit_key` 但 `payload_digest` 不一致时拒绝写入并抛出冲突错误。
 - 乐观锁：调用方传入 `expected_state_version` 且与库内当前版本不符时，事务回滚并抛出乐观锁错误。
 - 版本回滚：切换到历史 `rule_version` 后，下游归一化、梯度累积与烧焦仲裁立即采用目标版本参数，槽位读取目标版本对应的隔离检查点，不受废弃版本数据干扰。
+- 精确撤回（`retract`）：
+  - 每个槽位提交在 `jig_commits` 中留存逐提交证据包：24 位定点分片累加器（含该批 `min_cd/max_cd` 极值出处）、整流步回执 `grad_update_json`、紧凑烧边回执 `burn_receipt_json` 与按有效样本内容计算的 `content_fingerprint`。
+  - 撤回时不做有损的聚合相减，而是将该 `(tank_id, rule_version)` 下所有未撤回提交按入账顺序事件溯源重建检查点：均值/标准差/计数、电流极值 `min_cd/max_cd`、烧边隔离与针孔计数/最高分、`grad_norm` 与步序号、水位全部恢复为“坏批从未入账”的等价状态；`state_version` 仅在首次撤回时 +1。
+  - 重复撤回同一 `commit_key` 视同重试：记录已为 `RETRACTED` 时返回当前已纠正检查点与 `idempotent_retry=true`，不再推进 `state_version`、不再二次生效；未知 `commit_key` 仍返回 404。
+  - 撤回同时写入 `retraction_tombstones`（以 `(tank_id, rule_version, content_fingerprint)` 为主键）。重启后墓碑与凭据随 SQLite 文件持久存在；迟到补传无论沿用原 `commit_key`（幂等命中已撤回账本）还是更换新 `commit_key`（内容指纹命中墓碑），都只会被抑制并累计 `hit_count`，坏批不得重新合并进检查点；不同内容的正常批不受影响。
+- 留存粒度裁定与凭据：系统在既有耗时（批次 P95/总时长）与 `tracemalloc` 峰值内存红线内，对 `RAW_SAMPLES`（逐批原始采样）、`COMPACT_EVIDENCE`（逐提交紧凑可回算证据）、`TANK_SUMMARY`（仅槽级汇总）三种粒度做真实探针测量；仅“可精确撤回且通过双红线”的候选具备资格，系统选择其中 `bytes_per_item` 最小者（当前裁定为 `COMPACT_EVIDENCE`）。裁定结果（红线、各候选测量、选择规则、理由、SHA-256 凭据哈希）写入 `retention_decisions` 表，并可经 CLI `retention` 与 HTTP `/api/v1/plating/retention` 查验；凭据哈希可独立验真。
 
 ## 4. CLI 与 HTTP 契约
 
@@ -47,6 +53,8 @@
 - `python3 -m chrome_rect_align.cli demo`（别名 `run`）：输出包含 `active_rule_version`、`parity_max_delta`、`tanks`、`quarantined_future`、`burn_quarantined`、`checkpoint_digest` 的 JSON。
 - `python3 -m chrome_rect_align.cli bench --items N --batches B`：输出 `items`、`batches`、`throughput_items_per_sec`、`p95_latency_ms`、`peak_memory_kb`、`bytes_per_item` 的 JSON。
 - `python3 -m chrome_rect_align.cli fault-replay`（别名 `fuzz`）：执行 7 项核心故障与等价校验并输出逐项结果 JSON，全部通过返回退出码 `0`。
+- `python3 -m chrome_rect_align.cli retract --commit-key <per-tank-key> [--db PATH]`：从现有撤回入口撤回一个已入账槽位批次，输出含 `retracted_now`/`idempotent_retry`/重建检查点/恢复整流回执/墓碑的 JSON；未知键退出码 `1`。
+- `python3 -m chrome_rect_align.cli retention [--db PATH] [--adjudicate] [--tier-override TIER] [--credential-out PATH]`：输出（或重新裁定并持久化）留存粒度裁定凭据 JSON。
 - `python3 -m chrome_rect_align.cli serve --host 0.0.0.0 --port 8000`：启动多线程标准库 HTTP 服务。
 
 ### 4.2 HTTP 端点
@@ -57,7 +65,9 @@
 - `GET /api/v1/plating/state` -> `200 {"active_rule": ..., "checkpoints": [...]}`
 - `GET /api/v1/plating/audit` -> `200 {"commits": [...], "summary": {...}}`
 - `POST /api/v1/plating/rollback` -> `200 {"previous_version": ..., "active_version": ...}` / `404`（目标版本不存在）
-- `POST /api/v1/plating/retract` -> `200 {"retracted": true, "checkpoint": ...}` / `404`（记录不存在）
+- `POST /api/v1/plating/retract` -> `200 {"retracted": true, "retracted_now": bool, "idempotent_retry": bool, "checkpoint": ..., "restored_gradient": ..., "tombstone": ...}`（首次撤回生效一次；重复撤回返回同一纠正后检查点且不推进版本）/ `404`（记录不存在）
+- `GET /api/v1/plating/retention` -> `200 {"credential": {...}}`：最新留存粒度裁定凭据（红线、候选测量、选定粒度、哈希）
+- `POST /api/v1/plating/retention/adjudicate` -> `200 {"credential": {...}}`（可带 `{"tier_override": "..."}`）/ `400`（非法粒度）
 - 未知路径 -> `404 {"error": "not_found", "path": ...}`
 
 ## 5. 二期演进接口兼容约定

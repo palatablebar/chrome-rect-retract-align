@@ -149,5 +149,19 @@ class PlatingGradScheduler:
         self._steps[tank_id] = idx + 1
         return commit_gradient_step(acc, self._config, idx)
 
+    def reconcile_step_cursor(self, tank_id: str, next_step_index: int) -> None:
+        """Rewind/seed the per-tank logical step cursor after a retraction or restart.
+
+        ``next_step_index`` is the zero-based index the next committed step must use;
+        normally it equals the number of currently surviving ledger commits for the
+        tank/rule version. Any uncommitted micro-batch buffer for the tank is dropped.
+        """
+        self._accumulators.pop(tank_id, None)
+        self._steps[tank_id] = max(0, int(next_step_index))
+
+    def step_cursor(self, tank_id: str) -> int:
+        """Return the next step index the scheduler will assign to this tank."""
+        return int(self._steps.get(tank_id, 0))
+
     def pending_tanks(self) -> tuple[str, ...]:
         return tuple(sorted(self._accumulators))

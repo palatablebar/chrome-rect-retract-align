@@ -22,9 +22,11 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "description": "List all registered HTTP endpoints"},
     {"method": "POST", "path": "/api/v1/plating/jigs", "description": "Ingest and align jig current-density micro-batch"},
     {"method": "GET", "path": "/api/v1/plating/state", "description": "Query active rule version and tank checkpoints"},
-    {"method": "GET", "path": "/api/v1/plating/audit", "description": "Query recent jig_commits ledger and quarantine summary"},
+    {"method": "GET", "path": "/api/v1/plating/audit", "description": "Query recent jig_commits ledger, retraction tombstones and quarantine summary"},
     {"method": "POST", "path": "/api/v1/plating/rollback", "description": "Switch or rollback active bath_rule_versions"},
-    {"method": "POST", "path": "/api/v1/plating/retract", "description": "Retract a late or faulty jig commit"},
+    {"method": "POST", "path": "/api/v1/plating/retract", "description": "Retract a late or faulty jig commit (idempotent retry; exact state rebuild)"},
+    {"method": "GET", "path": "/api/v1/plating/retention", "description": "Latest retention-granularity adjudication credential with red-line measurements"},
+    {"method": "POST", "path": "/api/v1/plating/retention/adjudicate", "description": "Re-run retention granularity adjudication and persist a new credential"},
 )
 
 
@@ -69,6 +71,10 @@ class PlatingHttpRouter:
             return self._handle_post_rollback(body)
         if m == "POST" and path == "/api/v1/plating/retract":
             return self._handle_post_retract(body)
+        if m == "GET" and path == "/api/v1/plating/retention":
+            return HTTPStatus.OK.value, {"credential": self._workflow.get_retention_credential()}
+        if m == "POST" and path == "/api/v1/plating/retention/adjudicate":
+            return self._handle_post_retention_adjudicate(body)
         return HTTPStatus.NOT_FOUND.value, {"error": "not_found", "method": m, "path": path}
 
     @staticmethod
@@ -143,9 +149,31 @@ class PlatingHttpRouter:
         if not commit_key or not isinstance(commit_key, str):
             return HTTPStatus.BAD_REQUEST.value, {"error": "commit_key_required"}
         try:
-            return HTTPStatus.OK.value, self._workflow.retract_commit(commit_key)
+            result = self._workflow.retract_commit(commit_key)
+            # Unknown keys remain 404; an already-retracted key is an idempotent retry and
+            # returns 200 with idempotent_retry=true (the withdrawal takes effect once).
+            return HTTPStatus.OK.value, result
         except CommitNotFoundError as exc:
             return HTTPStatus.NOT_FOUND.value, {"error": "commit_not_found", "detail": str(exc)}
+
+    def _handle_post_retention_adjudicate(
+        self, body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        if body is None or body == b"":
+            payload: dict[str, Any] = {}
+        else:
+            parsed, err = self._parse_json_body(body)
+            if err is not None or parsed is None:
+                return HTTPStatus.BAD_REQUEST.value, {"error": err or "invalid_body"}
+            payload = parsed
+        override = payload.get("tier_override")
+        if override is not None and not isinstance(override, str):
+            return HTTPStatus.BAD_REQUEST.value, {"error": "tier_override_must_be_string"}
+        try:
+            credential = self._workflow.adjudicate_retention(tier_override=override)
+            return HTTPStatus.OK.value, {"credential": credential}
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_tier", "detail": str(exc)}
 
 
 def create_http_server(host: str, port: int, workflow: PlatingAlignmentWorkflow) -> ThreadingHTTPServer:

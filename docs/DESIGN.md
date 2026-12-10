@@ -54,12 +54,26 @@ cli.py ──► workflow.py, http_api.py, ampere_replay_bench
 `rectifier_ckpt_db` 开启 `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 写事务，通过三张表支撑完整状态传播：
 
 - `bath_rule_versions`：管理铬酐槽液目标电流密度、容许漂移阈值、烧焦隔离阈值、梯度限幅与学习率，全局同一时刻仅有一个 `ACTIVE` 版本，并向下游 `bath_ampere_norm`、`plating_grad_sched`、`burn_edge_arbiter` 传播。
-- `jig_commits`：以 `commit_key` 主键实现幂等去重（相同摘要重放返回幂等命中，冲突摘要报错）并记录撤回状态。
-- `tank_checkpoints`：以 `(tank_id, rule_version)` 复合主键存储检查点与递增 `state_version`，写入时强制校验 `expected_state_version`，并天然隔离不同配方版本的历史累积状态。
+- `jig_commits`：以 `commit_key` 主键实现幂等去重（相同摘要重放返回幂等命中，冲突摘要报错）并记录撤回状态；每行额外持久化逐提交 `delta_accum_json`（定点分片累加器，含批次内电流极值）、`grad_update_json`（整流步回执）、`burn_receipt_json`（烧边聚合回执）与 `content_fingerprint`（有效样本规范摘要）。
+- `tank_checkpoints`：以 `(tank_id, rule_version)` 复合主键存储检查点与递增 `state_version`，写入时强制校验 `expected_state_version`，并天然隔离不同配方版本的历史累积状态；除均值/标准差/梯度范数/烧边计数外，还落盘 `min_cd/max_cd`、针孔计数、烧边最高分与步序号。
+- `retraction_tombstones`：撤回时按内容指纹写入的持久墓碑（含命中计数），使重启与更换 `commit_key` 的迟到补传都无法把坏批重新合并回槽态。
+- `retention_decisions`：留存粒度裁定凭据（红线、三候选实测、选择规则、理由与 SHA-256 哈希）， append-only 留痕。
 
-### 3.5 有界流式内存控制
+撤回采用**事件溯源精确重建**而非聚合相减：首次撤回在同一 `BEGIN IMMEDIATE` 事务内把提交标记 `RETRACTED`、写入墓碑，然后按 `rowid` 顺序合并该槽位该版本全部未撤回提交的逐提交证据，重建累加器并重新派生极值、烧边汇总与整流梯度头条，最后把 `state_version` 加一。由于 `merge_accumulators` 的极值通道取各提交 `min/max` 的极值，重建结果与“坏批从未入账”的控制时间线逐字段一致；旧的 `retract_accumulator` 减法原语仍保留给分片级测试与单分片撤回场景。重复撤回走幂等重试分支，直接返回当前纠正检查点，不产生第二次版本推进。工作流在撤回/抑制后把内存中的余弦步游标对齐到幸存提交数，文件库重启时亦按幸存提交数播种游标。
+
+### 3.5 有界流式内存控制与留存粒度裁定
 
 流水线按批流式消费并只持久化固定大小的槽级摘要检查点与有限窗口审计记录，不保留全量历史样本矩阵，保证 `tracemalloc` 峰值内存随单批规模呈线性 `O(N)` 增长。
+
+精确撤回要求保留足以重建被撤批次全部通道的证据，但逐批保留原始采样会显著抬高落盘与盘点成本，只留槽级汇总又无法恢复极值出处与逐批烧边/整流回执。系统因此新增 `retention_governance` 子包，在既有耗时红线（探针批次 P95 ≤ 25 ms、整轮 ≤ 500 ms，锚定 `cli bench --items 600 --batches 6` 参考量级）与峰值内存红线（`tracemalloc` 峰值 ≤ 1024 KB，对照现有 O(N) 缩放不变式）内，对三种粒度做同负载真实测量：
+
+| 粒度 | 精确撤回 | 实测留存体积（300 项探针） | 结论 |
+| --- | --- | --- | --- |
+| `RAW_SAMPLES` 逐批原始采样 | 是 | ≈ 255 B/项 | 过细，落盘/盘点成本高 |
+| `COMPACT_EVIDENCE` 逐提交紧凑证据 | 是 | ≈ 41 B/项 | 红线内成本最低的精确粒度，系统选定 |
+| `TANK_SUMMARY` 仅槽级汇总 | 否 | ≈ 17 B/项 | 不满足撤回 SLA，不合格 |
+
+裁定规则为“在通过时间/内存双红线且 `exact_retraction=true` 的候选中选择 `bytes_per_item` 最小者”，测量值、红线、排名、理由与 SHA-256 哈希组成凭据写入 `retention_decisions`，并经 `GET /api/v1/plating/retention` 与 `cli retention` 可查验、可验真。运行时每个提交按裁定粒度携带 `evidence_tier`（默认 `COMPACT_EVIDENCE`；显式裁定 `RAW_SAMPLES` 时额外落 `raw_evidence_json`），而逐提交定点累加器/梯度/烧边回执是精确撤回的最小证据底账。
 
 ## 4. 二期演进预留挂钩
 

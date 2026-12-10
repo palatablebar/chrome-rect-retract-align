@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 from .ampere_replay_bench import run_fault_replay, run_memory_latency_bench
 from .http_api import create_http_server
+from .rectifier_ckpt_db import CommitNotFoundError
 from .workflow import PlatingAlignmentWorkflow
 
 
@@ -58,6 +59,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite database path",
     )
 
+    retract_cmd = sub.add_parser(
+        "retract",
+        help="Withdraw a committed tank batch by its per-tank commit_key (idempotent retry)",
+    )
+    retract_cmd.add_argument("--commit-key", required=True, help="Per-tank commit key, e.g. batch-1:TANK-CR01")
+    retract_cmd.add_argument(
+        "--db", type=str, default=os.environ.get("CHROME_RECT_DB", ":memory:"), help="SQLite database path"
+    )
+
+    retention_cmd = sub.add_parser(
+        "retention",
+        help="Show or re-run the retention granularity adjudication credential",
+    )
+    retention_cmd.add_argument(
+        "--db", type=str, default=os.environ.get("CHROME_RECT_DB", ":memory:"), help="SQLite database path"
+    )
+    retention_cmd.add_argument("--adjudicate", action="store_true", help="Re-run the adjudication and persist a new credential")
+    retention_cmd.add_argument("--tier-override", type=str, default=None, help="Force a tier (RAW_SAMPLES/COMPACT_EVIDENCE/TANK_SUMMARY)")
+    retention_cmd.add_argument("--credential-out", type=str, default=None, help="Write the credential JSON to this file path")
+
     return parser
 
 
@@ -87,6 +108,35 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, str]:
         report = run_fault_replay(seed=args.seed)
         code = 0 if report.all_passed else 1
         return code, json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+
+    if args.command == "retract":
+        workflow = PlatingAlignmentWorkflow(db_path=args.db)
+        try:
+            payload = workflow.retract_commit(args.commit_key)
+            return 0, json.dumps(payload, ensure_ascii=False, indent=2)
+        except CommitNotFoundError as exc:
+            return 1, json.dumps(
+                {"error": "commit_not_found", "commit_key": args.commit_key, "detail": str(exc)},
+                ensure_ascii=False, indent=2,
+            )
+        finally:
+            workflow.close()
+
+    if args.command == "retention":
+        workflow = PlatingAlignmentWorkflow(db_path=args.db)
+        try:
+            if args.adjudicate:
+                credential = workflow.adjudicate_retention(tier_override=args.tier_override)
+            else:
+                credential = workflow.get_retention_credential()
+            if args.credential_out:
+                with open(args.credential_out, "w", encoding="utf-8") as handle:
+                    json.dump(credential, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            return 0, json.dumps(credential, ensure_ascii=False, indent=2)
+        except ValueError as exc:
+            return 2, json.dumps({"error": "invalid_tier", "detail": str(exc)}, ensure_ascii=False, indent=2)
+        finally:
+            workflow.close()
 
     if args.command == "serve":
         workflow = PlatingAlignmentWorkflow(db_path=args.db)

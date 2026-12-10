@@ -40,15 +40,16 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli serve --host 127.0.0.1 --port 80
 
 ## 架构与模块划分
 
-系统采用严格有向无环图（DAG）分层，包含 7 个独立业务子包（每个子包对外仅暴露 `schemas.py` 与 `facade.py` 门面）及顶层编排 `workflow.py`：
+系统采用严格有向无环图（DAG）分层，包含 8 个独立业务子包（每个子包对外仅暴露 `schemas.py` 与 `facade.py` 门面）及顶层编排 `workflow.py`：
 
 1. `anode_jig_loader`：阳极挂具电流密度采样接入、因果时间水位截断（阻断未来窗口样本泄露）、空挂具/陪镀件/缺失哨兵零贡献掩码与规范排序。
 2. `bath_ampere_norm`：高基线铬酐槽液电流密度（如 `10^8` 量级偏置）与槽温中心化缩放，防护大底数相减精度丢失，并在零方差与空槽位下稳定输出零偏移。
 3. `tank_cell_reducer`：基于 24 位定点量化 `decimal.Decimal` 的多整流槽位确定性分片归约与平行轴偏移合并，保证逐条、微批、合批、乱序、分片五态精确数值等价，并支持迟到挂具撤回。
 4. `plating_grad_sched`：整流器输出安培梯度微批累积、逻辑步边界统一全局范数限幅与余弦衰减调度，配合配方版本切换自动隔离旧版未提交梯度。
 5. `burn_edge_arbiter`：工件边角烧焦与针孔漂移风险打分、极端大/小分值防上下溢归一权重计算以及离群挂具隔离决策。
-6. `rectifier_ckpt_db`：SQLite WAL 持久化，维护 `bath_rule_versions`、`jig_commits` 与 `tank_checkpoints` 三张业务表，提供 `BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回标记与版本回滚隔离。
+6. `rectifier_ckpt_db`：SQLite WAL 持久化，维护 `bath_rule_versions`、`jig_commits`、`tank_checkpoints`、`retraction_tombstones` 与 `retention_decisions` 五张业务表，提供 `BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回标记、内容指纹墓碑、事件溯源精确回算与版本回滚隔离。
 7. `ampere_replay_bench`：合成高基线/掩码/极值采样负载、五态数值等价对拍器、故障重放验证器与 `tracemalloc` O(N) 内存时延基准。
+8. `retention_governance`：在现有耗时与峰值内存红线内对 `RAW_SAMPLES`/`COMPACT_EVIDENCE`/`TANK_SUMMARY` 三种留存粒度做实测裁定，输出带 SHA-256 凭据哈希的留存决策并交由账本持久化。
 
 ## HTTP 接口说明
 
@@ -60,7 +61,16 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli serve --host 127.0.0.1 --port 80
 - `GET /api/v1/plating/state`：查询活跃槽液配方版本与各整流槽当前检查点状态（均值、标准差、梯度范数、隔离数）。
 - `GET /api/v1/plating/audit`：查询最近提交账本 `jig_commits`、撤回记录与隔离摘要。
 - `POST /api/v1/plating/rollback`：切换或回滚活跃 `bath_rule_versions`，自动隔离回滚前版本的槽位累积器与梯度缓存。
-- `POST /api/v1/plating/retract`：按 `commit_key` 撤回迟到或异常挂具批次并原子回算槽位检查点。
+- `POST /api/v1/plating/retract`：按 `commit_key`（槽位级键，如 `batch-01:TANK-CR01`）撤回异常挂具批次，基于逐提交证据事件溯源精确重建槽位（电流极值、烧边统计、整流梯度输出同步恢复到坏批从未入账的状态）；重复撤回按重试幂等生效一次，重启与更换 `commit_key` 的迟到补传由内容指纹墓碑拦截。
+- `GET /api/v1/plating/retention` 与 `POST /api/v1/plating/retention/adjudicate`：查询/重跑留存粒度裁定凭据（红线、三粒度实测、选定 `COMPACT_EVIDENCE` 与哈希）。
+
+命令行同样提供撤回与凭据入口（文件库跨进程/重启场景）：
+
+```bash
+PYTHONPATH=src python3 -m chrome_rect_align.cli retract --db /tmp/chrome_rect_align.db \
+  --commit-key demo-hardchrome-01:TANK-CR01
+PYTHONPATH=src python3 -m chrome_rect_align.cli retention --db /tmp/chrome_rect_align.db --adjudicate
+```
 
 ## 二期演进预留
 

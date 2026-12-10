@@ -25,7 +25,11 @@ class RuleVersionNotFoundError(CheckpointStoreError):
 
 
 class CommitNotFoundError(CheckpointStoreError):
-    """Raised when retracting an unknown or already-retracted commit_key."""
+    """Raised when retracting an unknown commit_key."""
+
+
+class RetractedPayloadSuppressed(CheckpointStoreError):
+    """Raised only by strict callers when an upload matches a retracted content tombstone."""
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,11 @@ class TankCheckpointRecord:
     burn_quarantined: int
     accumulator: TankCellAccumulator
     updated_at_ms: int
+    min_cd: str = "0"
+    max_cd: str = "0"
+    burn_pinhole_count: int = 0
+    burn_max_score: str = "0"
+    grad_step_index: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -95,6 +104,38 @@ class CommitOutcome:
     commit_key: str
     idempotent_replay: bool
     checkpoint: TankCheckpointRecord
+    suppressed: bool = False
+    suppression_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RetractReceipt:
+    """Receipt for the existing retract entry, making retry semantics and rebuild evidence explicit."""
+
+    commit_key: str
+    tank_id: str
+    rule_version: int
+    retracted_now: bool
+    idempotent_retry: bool
+    checkpoint: TankCheckpointRecord
+    rebuilt_from_commits: int
+    restored_gradient: dict[str, Any] | None = None
+    restored_burn_receipt: dict[str, Any] | None = None
+    tombstone: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "commit_key": self.commit_key,
+            "tank_id": self.tank_id,
+            "rule_version": self.rule_version,
+            "retracted_now": self.retracted_now,
+            "idempotent_retry": self.idempotent_retry,
+            "checkpoint": self.checkpoint.to_dict(),
+            "rebuilt_from_commits": self.rebuilt_from_commits,
+            "restored_gradient": self.restored_gradient,
+            "restored_burn_receipt": self.restored_burn_receipt,
+            "tombstone": self.tombstone,
+        }
 
 
 @dataclass(frozen=True)
